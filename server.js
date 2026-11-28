@@ -4119,6 +4119,105 @@ wss.on('connection', (ws, req)=>{
   ws.on('close',()=>clearInterval(iv));
 });
 
+// ── Konsol perintah per situs (⌨ CMD di Virtual Hosts) ──
+// Runs ONE light, non-interactive command at a time in the site's project folder (the folder holding `artisan`
+// for Laravel, see vhostProjectDir) as www-data by default, so files created by artisan/composer get the right
+// owner and a typo cannot touch the system. Running as root needs the explicit asRoot flag. Every run needs the
+// panel password, is limited by a timeout, captured with an output cap, and written to an audit log.
+// Test overrides: PANEL_CMD_USER, PANEL_CMD_LOG, PANEL_CMD_TIMEOUT_MS.
+const CMD_USER = process.env.PANEL_CMD_USER || 'www-data';
+const CMD_LOG = process.env.PANEL_CMD_LOG || '/var/log/ps-panel-cmd.log';
+const CMD_TIMEOUT_MS = +process.env.PANEL_CMD_TIMEOUT_MS || 10 * 60 * 1000;
+const CMD_OUT_MAX = 1024 * 1024;
+const CMD_JOBS = new Map();            // id -> job (the last 20)
+const CMD_BY_DOMAIN = new Map();       // domain -> id of the running job
+function cmdIds(name) {
+  try {
+    const u = spawnSync('id', ['-u', name], { encoding: 'utf8' }), g = spawnSync('id', ['-g', name], { encoding: 'utf8' });
+    if (u.status === 0 && g.status === 0) return { uid: parseInt(u.stdout, 10), gid: parseInt(g.stdout, 10) };
+  } catch {}
+  return null;
+}
+// Things that need a real terminal cannot work here; say so instead of hanging.
+function cmdInteractiveHint(c) {
+  const first = c.trim().split(/\s+/)[0];
+  if (/^(nano|vi|vim|top|htop|less|more|man|watch|ssh|screen|tmux|mysql|psql)$/.test(first)) return `"${first}" butuh terminal interaktif dan tidak bisa dijalankan di konsol ini.`;
+  if (/artisan\s+tinker\b/.test(c) && !/--execute\b|\s-e[\s=]/.test(c)) return 'tinker interaktif tidak bisa di sini. Pakai: php artisan tinker --execute="echo App\\Models\\User::count();"';
+  return null;
+}
+function cmdAppendLog(rec) { try { fs.appendFileSync(CMD_LOG, JSON.stringify(rec) + '\n', { mode: 0o600 }); } catch {} }
+function cmdSite(domain) {
+  if (typeof domain !== 'string' || !/^[a-zA-Z0-9.\-_]+$/.test(domain) || !fs.existsSync(path.join(VHOSTS_DIR, `${domain}.conf`))) return null;
+  const dir = vhostProjectDir(domain);
+  return { domain, dir, exists: fs.existsSync(dir), laravel: fs.existsSync(path.join(dir, 'artisan')) };
+}
+app.get('/api/cmd/info', auth, (req, res) => {
+  const s = cmdSite(String(req.query.domain || ''));
+  if (!s) return res.status(404).json({ error: 'Situs tidak ditemukan' });
+  const id = CMD_BY_DOMAIN.get(s.domain);
+  res.json({ ...s, user: CMD_USER, userExists: !!cmdIds(CMD_USER), runningJob: id && CMD_JOBS.get(id) && CMD_JOBS.get(id).status === 'running' ? id : null, timeoutMin: Math.round(CMD_TIMEOUT_MS / 60000) });
+});
+app.post('/api/cmd/run', auth, (req, res) => {
+  if (!checkPanelPassword(req, res)) return;
+  const b = req.body || {};
+  const s = cmdSite(b.domain);
+  if (!s) return res.status(404).json({ error: 'Situs tidak ditemukan' });
+  if (!s.exists) return res.status(400).json({ error: `Folder ${s.dir} tidak ada` });
+  let cmd = typeof b.command === 'string' ? b.command.trim() : '';
+  if (!cmd || cmd.length > 2000 || /\0/.test(cmd)) return res.status(400).json({ error: 'Perintah kosong atau terlalu panjang (maks 2000 karakter)' });
+  const hint = cmdInteractiveHint(cmd);
+  if (hint) return res.status(400).json({ error: hint });
+  if (CMD_BY_DOMAIN.has(s.domain)) return res.status(409).json({ error: 'Masih ada perintah yang berjalan di situs ini' });
+  const asRoot = b.asRoot === true;
+  const ids = asRoot ? null : cmdIds(CMD_USER);
+  if (!asRoot && !ids) return res.status(400).json({ error: `User "${CMD_USER}" tidak ditemukan di server` });
+  // artisan would stop and ask on prompts (migrate in production, …): there is no keyboard, so never ask.
+  if (/^php\s+artisan\b/.test(cmd) && !/\s(--no-interaction|-n)\b/.test(cmd)) cmd += ' --no-interaction';
+  const env = { ...process.env, TERM: 'dumb', NO_COLOR: '1', LANG: process.env.LANG || 'C.UTF-8', HOME: asRoot ? '/root' : (fs.existsSync('/var/www') ? '/var/www' : '/tmp'), COMPOSER_ALLOW_SUPERUSER: '1', COMPOSER_NO_INTERACTION: '1' };
+  const job = { id: crypto.randomBytes(6).toString('hex'), domain: s.domain, dir: s.dir, command: cmd, asRoot, user: asRoot ? 'root' : CMD_USER,
+    status: 'running', startedAt: new Date().toISOString(), finishedAt: null, exitCode: null, signal: null, timedOut: false, out: '', truncated: false };
+  let child;
+  try {
+    child = spawn('bash', ['-c', cmd], { cwd: s.dir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'], ...(ids || {}) });
+  } catch (e) { return res.status(500).json({ error: 'Gagal memulai: ' + e.message }); }
+  job.pid = child.pid;
+  CMD_JOBS.set(job.id, job); CMD_BY_DOMAIN.set(s.domain, job.id);
+  for (const k of [...CMD_JOBS.keys()].slice(0, Math.max(0, CMD_JOBS.size - 20))) CMD_JOBS.delete(k);
+  const add = d => {
+    if (job.truncated) return;
+    job.out += d.toString('utf8');
+    if (job.out.length > CMD_OUT_MAX) { job.out = job.out.slice(0, CMD_OUT_MAX) + '\n[… output dipotong: melebihi 1 MB]\n'; job.truncated = true; }
+  };
+  child.stdout.on('data', add); child.stderr.on('data', add);
+  const killGroup = sig => { try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch {} } };
+  job._kill = killGroup;
+  const timer = setTimeout(() => { job.timedOut = true; killGroup('SIGTERM'); setTimeout(() => killGroup('SIGKILL'), 4000); }, CMD_TIMEOUT_MS);
+  const done = (code, signal, err) => {
+    if (job.status !== 'running') return;
+    clearTimeout(timer);
+    if (err) add(`\n[gagal menjalankan: ${err}]\n`);
+    job.status = 'done'; job.exitCode = code; job.signal = signal; job.finishedAt = new Date().toISOString();
+    if (CMD_BY_DOMAIN.get(job.domain) === job.id) CMD_BY_DOMAIN.delete(job.domain);
+    cmdAppendLog({ ts: job.startedAt, domain: job.domain, user: job.user, dir: job.dir, command: job.command, exit: code, signal, timedOut: job.timedOut, ms: Date.parse(job.finishedAt) - Date.parse(job.startedAt) });
+  };
+  child.on('close', (code, signal) => done(code, signal));
+  child.on('error', e => done(127, null, e.message));
+  res.json({ ok: true, id: job.id, command: cmd, dir: s.dir, user: job.user });
+});
+app.get('/api/cmd/job/:id', auth, (req, res) => {
+  const j = CMD_JOBS.get(req.params.id);
+  if (!j) return res.status(404).json({ error: 'Not found' });
+  const from = Math.max(0, parseInt(req.query.from, 10) || 0);
+  res.json({ id: j.id, domain: j.domain, command: j.command, user: j.user, status: j.status, exitCode: j.exitCode, signal: j.signal, timedOut: j.timedOut,
+    truncated: j.truncated, out: j.out.slice(from), next: j.out.length, startedAt: j.startedAt, finishedAt: j.finishedAt });
+});
+app.post('/api/cmd/job/:id/stop', auth, (req, res) => {
+  const j = CMD_JOBS.get(req.params.id);
+  if (!j || j.status !== 'running') return res.status(409).json({ error: 'Tidak ada perintah yang berjalan' });
+  j._kill('SIGTERM'); setTimeout(() => { if (j.status === 'running') j._kill('SIGKILL'); }, 4000);
+  res.json({ ok: true });
+});
+
 // ── Uji Beban (load test) ──
 // Measures what THIS server can do, not the network: a child process (so the panel's own event loop is
 // never blocked and Stop = kill) sends GET requests to 127.0.0.1 with the site's Host header, in steps of
