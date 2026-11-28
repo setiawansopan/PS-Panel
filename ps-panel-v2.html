@@ -100,6 +100,14 @@ body::before{content:'';position:fixed;inset:0;background-image:linear-gradient(
 .lt-verdict p b{color:var(--text)}
 .lt-hist{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 12px;border:1px solid var(--line);border-radius:9px;margin-bottom:6px;cursor:pointer;font-family:var(--mono);font-size:11px;background:var(--ink3)}
 .lt-hist:hover{border-color:var(--line2)}.lt-hist.sel{border-color:var(--accent)}
+.cmd-out{background:#060a10;border:1px solid var(--line);border-radius:12px;padding:14px 16px;font-family:var(--mono);font-size:11px;color:#c9d4e6;line-height:1.7;height:340px;max-height:50vh;overflow:auto;white-space:pre-wrap;word-break:break-word}
+.cmd-out .c-cmd{color:var(--accent)}.cmd-out .c-err{color:var(--danger)}.cmd-out .c-dim{color:#6b7794}
+.cmd-row{display:flex;gap:8px;align-items:center;margin-top:10px}
+.cmd-row .ps{font-family:var(--mono);color:var(--accent);font-size:13px}
+.cmd-row input{flex:1;font-family:var(--mono);font-size:12px}
+.cmd-quick{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
+.cmd-quick button{font-family:var(--mono);font-size:10px;padding:4px 9px;border-radius:7px;border:1px solid var(--line2);background:var(--ink3);color:var(--muted);cursor:pointer}
+.cmd-quick button:hover{color:var(--accent);border-color:rgba(110,231,183,.4)}
 .tabs{display:flex;gap:4px;flex-wrap:wrap;border-bottom:1px solid var(--line);margin-bottom:16px;overflow-x:auto}
 .tab{background:none;border:0;border-bottom:2px solid transparent;color:var(--muted);font:600 13px var(--font);padding:9px 14px;cursor:pointer;white-space:nowrap;margin-bottom:-1px}
 .tab:hover{color:var(--text,inherit)}
@@ -1510,6 +1518,35 @@ body.light #login-screen::after{background:radial-gradient(ellipse 60% 50% at 50
   </div>
 </div>
 
+<div class="mbg" id="m-cmd">
+  <div class="modal" style="max-width:920px;width:94vw">
+    <h3 style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+      <span>Konsol <span id="cmd-domain" style="color:var(--accent);font-size:14px;font-weight:400"></span></span>
+      <span id="cmd-state" style="font-family:var(--mono);font-size:10px;color:var(--muted);font-weight:400"></span>
+    </h3>
+    <div style="font-family:var(--mono);font-size:10px;color:var(--muted);line-height:1.8">
+      Folder: <code id="cmd-dir" style="color:var(--accent)">—</code> · dijalankan sebagai <b id="cmd-user">www-data</b><br>
+      Untuk perintah ringan, satu per satu, tanpa interaksi (tidak ada <code>nano</code>, <code>top</code>, <code>tinker</code> interaktif). Batas waktu <span id="cmd-to">10</span> menit.
+    </div>
+    <div class="cmd-quick" id="cmd-quick"></div>
+    <div class="cmd-out" id="cmd-out"><span class="c-dim">// ketik perintah di bawah, lalu Enter. Klik tombol cepat di atas untuk mengisi kolom (belum dijalankan).</span></div>
+    <div class="cmd-row">
+      <span class="ps">$</span>
+      <input class="inp" id="cmd-in" placeholder="php artisan about" autocomplete="off" spellcheck="false" style="margin:0" onkeydown="cmdKey(event)">
+      <button class="btn" id="cmd-run" onclick="cmdRun()">▶ Jalankan</button>
+      <button class="btn btn-red" id="cmd-stop" onclick="cmdStop()" style="display:none">■ Stop</button>
+    </div>
+    <div class="frow" style="margin-top:12px;align-items:center">
+      <div class="fg" style="max-width:240px"><label class="inp-lbl" for="cmd-pw">Password panel</label><input class="inp" type="password" id="cmd-pw" placeholder="••••••••" autocomplete="current-password"></div>
+      <label style="font-family:var(--mono);font-size:11px;color:var(--muted);display:flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" id="cmd-root"> jalankan sebagai <b style="color:var(--danger)">root</b> (hati-hati)</label>
+    </div>
+    <div class="mf" style="gap:8px">
+      <button class="btn btn-ghost" onclick="document.getElementById('cmd-out').innerHTML=''">Bersihkan layar</button>
+      <button class="btn btn-ghost" onclick="cmdClose()">Tutup</button>
+    </div>
+  </div>
+</div>
+
 <div class="mbg" id="m-env-edit">
   <div class="modal" style="max-width:780px;width:90vw">
     <h3 style="display:flex;align-items:center;justify-content:space-between">
@@ -2542,6 +2579,62 @@ async function ltStop(){
   ltMsg(r&&r.error?r.error:'menghentikan… (menunggu tahap berjalan selesai)',!(r&&r.error));
 }
 
+// ── Konsol perintah (⌨ CMD) ──
+let _cmdDomain=null,_cmdJob=null,_cmdTimer=null,_cmdHist=[],_cmdHi=-1;
+const cmdEl=id=>document.getElementById(id);
+const cmdAnsi=t=>t.replace(/\x1b\[[0-9;?]*[A-Za-z]/g,'');
+function cmdPrint(html){const o=cmdEl('cmd-out');o.insertAdjacentHTML('beforeend',html);o.scrollTop=o.scrollHeight;}
+function cmdLoadHist(){try{_cmdHist=JSON.parse(localStorage.getItem('psp_cmd_'+_cmdDomain)||'[]');}catch(e){_cmdHist=[];}_cmdHi=-1;}
+function cmdSaveHist(c){_cmdHist=[c,..._cmdHist.filter(x=>x!==c)].slice(0,30);try{localStorage.setItem('psp_cmd_'+_cmdDomain,JSON.stringify(_cmdHist));}catch(e){}}
+async function openCmd(domain){
+  _cmdDomain=domain;_cmdJob=null;clearTimeout(_cmdTimer);cmdLoadHist();
+  cmdEl('cmd-domain').textContent='— '+domain;cmdEl('cmd-state').textContent='';
+  cmdEl('cmd-out').innerHTML='<span class="c-dim">// ketik perintah di bawah, lalu Enter. Klik tombol cepat di atas untuk mengisi kolom (belum dijalankan).</span>\n';
+  cmdEl('cmd-in').value='';cmdEl('cmd-root').checked=false;
+  cmdEl('m-cmd').classList.add('open');
+  const i=await api('GET','/api/cmd/info?domain='+encodeURIComponent(domain));
+  if(!i||i.error){cmdPrint(`<span class="c-err">${esc((i&&i.error)||'gagal memuat info situs')}</span>\n`);return;}
+  cmdEl('cmd-dir').textContent=i.dir;cmdEl('cmd-user').textContent=i.user;cmdEl('cmd-to').textContent=i.timeoutMin;
+  if(!i.exists) cmdPrint(`<span class="c-err">Folder ${esc(i.dir)} tidak ada.</span>\n`);
+  if(!i.userExists) cmdPrint(`<span class="c-err">User ${esc(i.user)} tidak ada di server — hanya mode root yang bisa dipakai.</span>\n`);
+  const lar=[['migrate --force','php artisan migrate --force'],['optimize','php artisan optimize'],['optimize:clear','php artisan optimize:clear'],['queue:restart','php artisan queue:restart'],['storage:link','php artisan storage:link'],['about','php artisan about'],['route:list','php artisan route:list --except-vendor']];
+  const gen=[['ls -la','ls -la'],['git status','git status'],['git log','git log --oneline -5'],['php -v','php -v'],['composer install','composer install --no-dev --optimize-autoloader'],['df -h','df -h .']];
+  cmdEl('cmd-quick').innerHTML=(i.laravel?lar:[]).concat(gen).map(([l,c])=>`<button type="button" onclick="cmdFill(this.dataset.c)" data-c="${esc(c)}">${esc(l)}</button>`).join('');
+  if(i.runningJob){_cmdJob=i.runningJob;cmdPrint('<span class="c-dim">// menyambung ke perintah yang masih berjalan…</span>\n');cmdSetBusy(true);cmdPoll(0);}
+  cmdEl('cmd-in').focus();
+}
+function cmdFill(c){const i=cmdEl('cmd-in');i.value=c;i.focus();}
+function cmdSetBusy(b){cmdEl('cmd-run').style.display=b?'none':'';cmdEl('cmd-stop').style.display=b?'':'none';cmdEl('cmd-in').disabled=b;cmdEl('cmd-state').textContent=b?'berjalan…':'';}
+function cmdKey(e){
+  if(e.key==='Enter'){e.preventDefault();cmdRun();}
+  else if(e.key==='ArrowUp'&&_cmdHist.length){e.preventDefault();_cmdHi=Math.min(_cmdHist.length-1,_cmdHi+1);e.target.value=_cmdHist[_cmdHi];}
+  else if(e.key==='ArrowDown'){e.preventDefault();_cmdHi=Math.max(-1,_cmdHi-1);e.target.value=_cmdHi>=0?_cmdHist[_cmdHi]:'';}
+}
+async function cmdRun(){
+  const c=cmdEl('cmd-in').value.trim(); if(!c||_cmdJob) return;
+  const pw=cmdEl('cmd-pw').value; if(!pw){cmdPrint('<span class="c-err">// isi password panel dulu</span>\n');cmdEl('cmd-pw').focus();return;}
+  const root=cmdEl('cmd-root').checked;
+  if(root&&!confirm('Jalankan sebagai ROOT? Perintah salah bisa merusak server, dan file yang dibuat akan dimiliki root (sering merusak Laravel).')) return;
+  const r=await api('POST','/api/cmd/run',{password:pw,domain:_cmdDomain,command:c,asRoot:root});
+  if(!r||r.error){cmdPrint(`<span class="c-err">${esc((r&&r.error)||'gagal menjalankan')}</span>\n`);return;}
+  cmdSaveHist(c);_cmdHi=-1;cmdEl('cmd-in').value='';_cmdJob=r.id;
+  cmdPrint(`<span class="c-cmd">${esc(r.user)}@${esc(_cmdDomain)}:${esc(r.dir)}$ ${esc(r.command)}</span>\n`);
+  cmdSetBusy(true);cmdPoll(0);
+}
+async function cmdPoll(from){
+  clearTimeout(_cmdTimer); const id=_cmdJob; if(!id) return;
+  const d=await api('GET',`/api/cmd/job/${id}?from=${from}`);
+  if(id!==_cmdJob) return;
+  if(!d||d.error){cmdPrint('<span class="c-err">// koneksi ke server terputus</span>\n');_cmdJob=null;cmdSetBusy(false);return;}
+  if(d.out) cmdPrint(esc(cmdAnsi(d.out)));
+  if(d.status==='running'){_cmdTimer=setTimeout(()=>cmdPoll(d.next),700);return;}
+  const ok=d.exitCode===0;
+  cmdPrint(`<span class="${ok?'c-dim':'c-err'}">${d.timedOut?'[dihentikan: melewati batas waktu]':d.signal?'[dihentikan: '+esc(d.signal)+']':'[selesai, kode '+d.exitCode+']'}</span>\n`);
+  _cmdJob=null;cmdSetBusy(false);cmdEl('cmd-in').focus();
+}
+async function cmdStop(){if(_cmdJob) await api('POST',`/api/cmd/job/${_cmdJob}/stop`);}
+function cmdClose(){clearTimeout(_cmdTimer);cmdEl('m-cmd').classList.remove('open');cmdEl('cmd-pw').value='';_cmdJob=null;}
+
 // ── Virtual Hosts ──
 // ── PHP runtime (FrankenPHP embedded vs PHP-FPM) ──
 let _rt=null, _rtTarget=null;
@@ -2645,6 +2738,7 @@ async function loadVhosts(){
       <td style="display:flex;gap:5px;justify-content:flex-end">
         ${v.phpEnabled?`<button class="btn btn-ghost" style="padding:4px 11px;font-size:11px" onclick="openRuntimeModal('${v.domain}')">⇄ PHP</button>`:''}
         <button class="btn btn-ghost" style="padding:4px 11px;font-size:11px" onclick="openDocrootModal('${v.domain}')">⌂ Docroot</button>
+        <button class="btn btn-ghost" style="padding:4px 11px;font-size:11px" onclick="openCmd('${v.domain}')">⌨ CMD</button>
         <button class="btn btn-ghost" style="padding:4px 11px;font-size:11px" onclick="openEnvEditor('${v.domain}')">⚙ ENV</button>
         <button class="btn btn-red" style="padding:4px 11px;font-size:11px" onclick="delVhost('${v.domain}')">Remove</button>
       </td>

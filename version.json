@@ -1,7 +1,8 @@
 {
-  "version": "2.17.2",
-  "released": "2026-11-20",
+  "version": "2.18.0",
+  "released": "2026-11-28",
   "notes": [
-    "Dashboard: kartu Kesehatan web server dipindah ke bagian bawah (setelah Top Processes) agar metrik CPU, memori, disk, dan layanan tampil lebih dulu"
+    "Tombol baru ⌨ CMD di daftar Virtual Hosts: konsol untuk menjalankan perintah ringan (php artisan, composer, git, ls, dll.) langsung di folder project situs, dengan hasil tampil saat perintah berjalan, tombol Stop, riwayat perintah (panah atas/bawah), dan tombol cepat untuk perintah Laravel yang sering dipakai",
+    "Perintah dijalankan sebagai www-data (jalan sebagai root hanya lewat centang khusus), butuh password panel, dibatasi waktu 10 menit, dicatat di /var/log/ps-panel-cmd.log, dan artisan otomatis memakai --no-interaction. Perintah yang butuh terminal interaktif (nano, top, tinker interaktif) ditolak dengan petunjuk"
   ]
 }
