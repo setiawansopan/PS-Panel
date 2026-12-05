@@ -55,3 +55,36 @@ Satu tipe situs generik **"Aplikasi binary"** dengan preset Go dan Rust, bukan f
 ## 4. Persiapan ujian besar (±13.000 peserta)
 
 Bukan fitur panel, tetapi daftar persiapan: jadwal bertahap (gelombang/sesi), ukur baseline per jenis halaman (login, soal, simpan jawaban), optimasi aplikasi, tambah core atau pisahkan server database, kurangi beban per peserta (CDN untuk gambar, simpan jawaban dengan debounce), gladi resik beberapa minggu sebelumnya, dan rencana cadangan. PS Panel mengelola satu server, jadi skala ini mungkin butuh beberapa server.
+
+## 5. Arsitektur hibrida: aplikasi ujian terpisah, database bersama (catatan)
+
+**Status:** hanya catatan ide, belum diputuskan. Diskusi: bagian yang menanggung lalu lintas besar saat ujian (memuat soal, menyimpan jawaban) dipisah dari aplikasi admin/login. Admin dan login siswa tetap Laravel PHP; modul ujian bisa berupa aplikasi terpisah (Laravel for Go/Rust, atau PHP yang lebih ramping) di alamat masuk berbeda (mis. `ujian.<domain>`), mengakses **database PostgreSQL yang sama**.
+
+### Mengapa alamat terpisah, bukan pemisahan per path
+- Dua situs biasa di panel; tidak butuh aturan rute per path.
+- Deploy, proses, dan skala terpisah; bila modul ujian bermasalah, alamat ujian bisa dikembalikan ke aplikasi lama.
+- (Pemisahan per path di Caddy, `/ujian/*` ke binary dan sisanya ke PHP, juga mungkin, tetapi butuh serah-terima sesi yang lebih rumit.)
+
+### Kontrak data (inti pendekatan ini; bisa ditulis lebih dulu, apa pun bahasanya)
+- **Satu pemilik skema:** hanya aplikasi Laravel PHP yang menjalankan migrasi; aplikasi ujian memakai tabel yang sudah ada.
+- **Siapa menulis apa:** admin menulis soal/ujian/peserta; aplikasi ujian menulis sesi ujian dan jawaban. Batasi dengan role PostgreSQL terpisah per aplikasi (hak minimum per tabel).
+- **Format identik:** nilai status (enum), zona waktu, format JSON, nilai kosong, pembulatan, rumus skor, pengacakan soal, token perangkat. Kunci Redis/cache bersama pun perlu format yang disepakati.
+- **Uji kontrak** otomatis terhadap kedua aplikasi (kasus yang sama harus menghasilkan skor/urutan yang sama), dan **mode bayangan** (aplikasi baru ikut menghitung dari data nyata tanpa memengaruhi hasil) sebelum dipakai ujian sungguhan.
+- **Skema berversi:** perubahan kolom di aplikasi PHP wajib diumumkan dan diuji bersama.
+
+### Login ke aplikasi ujian
+- Paling sederhana: aplikasi ujian memeriksa login sendiri terhadap tabel `users` yang sama (hash bcrypt `$2y$` Laravel bisa diverifikasi di Go/Rust). Sesi tiap aplikasi terpisah.
+- Alternatif: serah-terima token bertanda tangan berumur pendek dari aplikasi PHP (satu kali login).
+
+### Susunan server (opsional)
+- **Dua server:** server 1 = Laravel PHP + PostgreSQL; server 2 = aplikasi ujian Go/Rust yang mengakses PostgreSQL di server 1.
+  - PostgreSQL mendengarkan di alamat jaringan privat (`listen_addresses`), `pg_hba.conf` hanya mengizinkan IP server 2 dengan user berhak terbatas, UFW membuka 5432 hanya untuk IP itu, lewat jaringan privat penyedia VPS dan TLS. Panel saat ini belum punya fitur untuk ini.
+  - PgBouncer (lihat bagian 2) paling berguna di susunan ini.
+  - Latensi antar server di pusat data yang sama biasanya 0,2–1 ms per query; hindari jaringan publik antar pusat data.
+  - Waspadai: jam server harus sinkron (NTP), file gambar soal disajikan dari server 1/CDN, cache bersama perlu mekanisme lintas server, dan panel hanya mengelola satu server per instance.
+  - Bila server 2 mati, alamat ujian bisa dialihkan kembali ke aplikasi PHP lama (rencana cadangan).
+- **Bila PostgreSQL yang jadi penghambat** (bukan PHP): memisahkan database ke server sendiri sering lebih efektif daripada memisahkan aplikasi.
+- **Ukur dulu** dengan `top` saat Uji Beban: CPU tinggi di `php-fpm` berarti penghambatnya PHP; di `postgres` berarti database.
+
+### Alternatif murah sebelum memisahkan aplikasi
+Soal disusun sekali menjadi satu berkas JSON (Redis atau berkas statis); jawaban dikirim berkelompok dan ditulis ke Redis lalu diteruskan lewat antrean; timer di sisi klien; worker mode untuk ayoujian (lihat bagian 3); endpoint PHP ringan untuk dua jalur panas saja.
