@@ -1,8 +1,8 @@
 {
-  "version": "2.19.0",
+  "version": "2.19.1",
   "released": "2026-12-12",
   "notes": [
-    "Halaman PostgreSQL: kartu baru Penjelajah Data (hanya-baca). Klik nama database di Database Sizes (atau pilih dari daftar), isi password panel, lalu pilih tabel untuk melihat isinya: tabel berhalaman, urut dengan klik judul kolom, cari di semua atau satu kolom, klik sel untuk melihat nilai lengkap, dan tab Struktur (kolom, indeks, batasan)",
-    "Aman: transaksi READ ONLY dengan batas waktu 8 detik, hanya nama database/tabel/kolom yang ada di katalog yang diterima, katalog sistem tidak bisa dibuka, kolom bernama password/token/secret disamarkan kecuali diminta, dan setiap akses dicatat di /var/log/ps-panel-db.log"
+    "Deploy dan Auto Deploy: dropdown virtual host kini memakai folder project (yang berisi artisan dan composer.json), bukan docroot (…/public). Kotak \"Laravel App\" otomatis tercentang untuk situs Laravel. Peringatan \"This looks like the app's public/ docroot\" saat membuat Auto Deploy tidak muncul lagi",
+    "Auto Deploy lebih andal: hanya event push yang men-deploy (create/delete/pull_request diabaikan, hapus branch dilewati); bila beberapa merge masuk berdekatan, deploy dijalankan satu per satu per folder dan push berikutnya diantrekan sehingga hasil akhirnya selalu commit terbaru; Deploy manual yang bertabrakan ditolak dengan pesan jelas; webhook lama yang tersimpan dengan path docroot diperbaiki otomatis saat deploy"
   ]
 }
