@@ -4119,6 +4119,144 @@ wss.on('connection', (ws, req)=>{
   ws.on('close',()=>clearInterval(iv));
 });
 
+// ── Penjelajah data PostgreSQL (hanya-baca) ──
+// Halaman PostgreSQL → Penjelajah Data: daftar tabel, isi tabel berhalaman, dan struktur. Setiap permintaan
+// butuh password panel, berjalan di transaksi READ ONLY dengan statement_timeout, dan hanya menerima nama
+// database/schema/tabel/kolom yang BENAR-BENAR ada di katalog (tidak pernah menyambung teks dari klien ke SQL
+// selain pengenal yang sudah divalidasi dan di-quote). Kolom bernama sensitif disamarkan kecuali diminta.
+// Test overrides: PANEL_DBBROWSE_LOG, PANEL_PG_HOST, PANEL_PG_PORT, PANEL_PG_USER.
+const DBB_LOG = process.env.PANEL_DBBROWSE_LOG || '/var/log/ps-panel-db.log';
+const DBB_TIMEOUT_MS = 8000, DBB_MAX_PAGE = 200, DBB_CELL_MAX = 2000;
+const DBB_SENSITIVE_RE = /(pass(word|wd)?|secret|token|api[_-]?key|private[_-]?key|two_factor|otp|recovery)/i;
+const dbbQuote = id => '"' + String(id).replace(/"/g, '""') + '"';
+function dbbPool(database) {
+  const creds = getCreds();
+  return new Pool({ host: process.env.PANEL_PG_HOST || 'localhost', port: +process.env.PANEL_PG_PORT || 5432, user: process.env.PANEL_PG_USER || 'postgres',
+    password: creds.PG_PASSWORD || '', database, max: 1, connectionTimeoutMillis: 4000, idleTimeoutMillis: 1000 });
+}
+// Runs fn(client) inside BEGIN READ ONLY … ROLLBACK, with timeouts; always releases the pool.
+async function dbbWithDb(database, fn) {
+  const pool = dbbPool(database);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN READ ONLY');
+    await client.query(`SET LOCAL statement_timeout = ${DBB_TIMEOUT_MS}`);
+    await client.query('SET LOCAL lock_timeout = 2000');
+    return await fn(client);
+  } finally {
+    try { await client.query('ROLLBACK'); } catch {}
+    client.release(); await pool.end().catch(() => {});
+  }
+}
+async function dbbCheckDb(name) {
+  if (typeof name !== 'string' || !name || name.length > 63) return false;
+  const pool = dbbPool('postgres');
+  try { const r = await pool.query('SELECT 1 FROM pg_database WHERE datname=$1 AND NOT datistemplate AND datallowconn', [name]); return r.rowCount > 0; }
+  finally { await pool.end().catch(() => {}); }
+}
+function dbbCell(v, col, mask) {
+  if (v === null || v === undefined) return { v: null };
+  if (mask && DBB_SENSITIVE_RE.test(col)) return { v: '••••••••', masked: true };
+  let s;
+  if (Buffer.isBuffer(v)) s = '\\x' + v.subarray(0, 64).toString('hex') + (v.length > 64 ? `… (${v.length} byte)` : '');
+  else if (v instanceof Date) s = isNaN(v) ? String(v) : v.toISOString();
+  else if (typeof v === 'object') { try { s = JSON.stringify(v); } catch { s = String(v); } }
+  else s = String(v);
+  return s.length > DBB_CELL_MAX ? { v: s.slice(0, DBB_CELL_MAX), truncated: true, len: s.length } : { v: s };
+}
+function dbbAudit(req, rec) { try { fs.appendFileSync(DBB_LOG, JSON.stringify({ ts: new Date().toISOString(), ...rec }) + '\n', { mode: 0o600 }); } catch {} }
+const dbbFail = (res, e) => res.status(500).json({ error: /statement timeout/i.test(e.message) ? 'Query terlalu lama (melewati 8 detik) — persempit filter atau pilih tabel lain.' : e.message });
+
+app.post('/api/dbbrowse/tables', auth, async (req, res) => {
+  if (!checkPanelPassword(req, res)) return;
+  const db = (req.body || {}).db;
+  try {
+    if (!(await dbbCheckDb(db))) return res.status(404).json({ error: 'Database tidak ditemukan' });
+    const rows = await dbbWithDb(db, async c => (await c.query(`
+      SELECT n.nspname AS schema, c.relname AS name, c.relkind AS kind,
+             CASE WHEN c.reltuples < 0 THEN NULL ELSE c.reltuples::bigint END AS est_rows,
+             CASE WHEN c.relkind IN ('r','p','m') THEN pg_total_relation_size(c.oid) END AS size
+        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE c.relkind IN ('r','p','v','m') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%'
+       ORDER BY n.nspname, c.relname`)).rows);
+    dbbAudit(req, { act: 'tables', db });
+    res.json({ db, tables: rows.map(r => ({ schema: r.schema, name: r.name, kind: r.kind === 'v' ? 'view' : r.kind === 'm' ? 'matview' : 'table', estRows: r.est_rows == null ? null : Number(r.est_rows), size: r.size == null ? null : Number(r.size) })) });
+  } catch (e) { dbbFail(res, e); }
+});
+
+// Validates schema.table against the catalog and returns its columns (or null).
+async function dbbColumns(c, schema, table) {
+  if (typeof schema !== 'string' || typeof table !== 'string') return null;
+  // System catalogs (e.g. pg_authid holds role password hashes) are not browsable.
+  if (schema === 'pg_catalog' || schema === 'information_schema' || /^pg_(toast|temp)/.test(schema)) return null;
+  const r = await c.query(`
+    SELECT a.attname AS name, format_type(a.atttypid, a.atttypmod) AS type, a.attnotnull AS notnull, pg_get_expr(d.adbin, d.adrelid) AS dflt, c.oid AS oid, c.relkind AS kind
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+      LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
+     WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('r','p','v','m')
+     ORDER BY a.attnum`, [schema, table]);
+  return r.rowCount ? r.rows : null;
+}
+
+app.post('/api/dbbrowse/rows', auth, async (req, res) => {
+  if (!checkPanelPassword(req, res)) return;
+  const b = req.body || {};
+  const size = Math.min(DBB_MAX_PAGE, Math.max(1, parseInt(b.size, 10) || 50));
+  const page = Math.max(0, parseInt(b.page, 10) || 0);
+  const q = typeof b.q === 'string' ? b.q.slice(0, 200) : '';
+  const reveal = b.reveal === true;
+  try {
+    if (!(await dbbCheckDb(b.db))) return res.status(404).json({ error: 'Database tidak ditemukan' });
+    const out = await dbbWithDb(b.db, async c => {
+      const cols = await dbbColumns(c, b.schema, b.table);
+      if (!cols) return null;
+      const names = cols.map(x => x.name);
+      const ref = `${dbbQuote(b.schema)}.${dbbQuote(b.table)}`;
+      const params = []; let where = '';
+      if (q) {
+        const like = '%' + q.replace(/[\\%_]/g, m => '\\' + m) + '%';
+        if (b.col && b.col !== '*') { if (!names.includes(b.col)) return { bad: 'Kolom tidak ditemukan' }; params.push(like); where = ` WHERE ${dbbQuote(b.col)}::text ILIKE $1`; }
+        else { params.push(like); where = ' WHERE t::text ILIKE $1'; }
+      }
+      let order = '';
+      if (b.sort) { if (!names.includes(b.sort)) return { bad: 'Kolom urutan tidak ditemukan' }; order = ` ORDER BY ${dbbQuote(b.sort)} ${b.dir === 'desc' ? 'DESC' : 'ASC'} NULLS LAST`; }
+      const r = await c.query(`SELECT * FROM ${ref} t${where}${order} LIMIT ${size + 1} OFFSET ${page * size}`, params);
+      const est = (await c.query('SELECT CASE WHEN reltuples < 0 THEN NULL ELSE reltuples::bigint END AS n FROM pg_class WHERE oid = $1', [cols[0].oid])).rows[0].n;
+      return { cols, r, est };
+    });
+    if (!out) return res.status(404).json({ error: 'Tabel tidak ditemukan' });
+    if (out.bad) return res.status(400).json({ error: out.bad });
+    const hasMore = out.r.rows.length > size, rows = out.r.rows.slice(0, size);
+    dbbAudit(req, { act: 'rows', db: b.db, schema: b.schema, table: b.table, page, size, filter: !!q, reveal });
+    res.json({ db: b.db, schema: b.schema, table: b.table, page, size, hasMore, estRows: out.est == null ? null : Number(out.est),
+      columns: out.cols.map(x => ({ name: x.name, type: x.type, sensitive: DBB_SENSITIVE_RE.test(x.name) })),
+      rows: rows.map(row => out.cols.map(x => dbbCell(row[x.name], x.name, !reveal))), revealed: reveal });
+  } catch (e) { dbbFail(res, e); }
+});
+
+app.post('/api/dbbrowse/structure', auth, async (req, res) => {
+  if (!checkPanelPassword(req, res)) return;
+  const b = req.body || {};
+  try {
+    if (!(await dbbCheckDb(b.db))) return res.status(404).json({ error: 'Database tidak ditemukan' });
+    const out = await dbbWithDb(b.db, async c => {
+      const cols = await dbbColumns(c, b.schema, b.table);
+      if (!cols) return null;
+      const oid = cols[0].oid;
+      const pk = (await c.query(`SELECT a.attname FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) WHERE i.indrelid = $1 AND i.indisprimary`, [oid])).rows.map(x => x.attname);
+      const idx = (await c.query(`SELECT indexname AS name, indexdef AS def FROM pg_indexes WHERE schemaname = $1 AND tablename = $2 ORDER BY indexname`, [b.schema, b.table])).rows;
+      const con = (await c.query(`SELECT conname AS name, contype AS type, pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conrelid = $1 ORDER BY contype, conname`, [oid])).rows;
+      return { cols, pk, idx, con };
+    });
+    if (!out) return res.status(404).json({ error: 'Tabel tidak ditemukan' });
+    dbbAudit(req, { act: 'structure', db: b.db, schema: b.schema, table: b.table });
+    res.json({ db: b.db, schema: b.schema, table: b.table,
+      columns: out.cols.map(x => ({ name: x.name, type: x.type, notNull: x.notnull, default: x.dflt, primary: out.pk.includes(x.name) })),
+      indexes: out.idx, constraints: out.con.map(x => ({ name: x.name, type: ({ p: 'PRIMARY KEY', f: 'FOREIGN KEY', u: 'UNIQUE', c: 'CHECK', x: 'EXCLUDE' })[x.type] || x.type, def: x.def })) });
+  } catch (e) { dbbFail(res, e); }
+});
+
 // ── Konsol perintah per situs (⌨ CMD di Virtual Hosts) ──
 // Runs ONE light, non-interactive command at a time in the site's project folder (the folder holding `artisan`
 // for Laravel, see vhostProjectDir) as www-data by default, so files created by artisan/composer get the right
