@@ -1,8 +1,8 @@
 {
-  "version": "2.18.0",
-  "released": "2026-11-28",
+  "version": "2.19.0",
+  "released": "2026-12-12",
   "notes": [
-    "Tombol baru ⌨ CMD di daftar Virtual Hosts: konsol untuk menjalankan perintah ringan (php artisan, composer, git, ls, dll.) langsung di folder project situs, dengan hasil tampil saat perintah berjalan, tombol Stop, riwayat perintah (panah atas/bawah), dan tombol cepat untuk perintah Laravel yang sering dipakai",
-    "Perintah dijalankan sebagai www-data (jalan sebagai root hanya lewat centang khusus), butuh password panel, dibatasi waktu 10 menit, dicatat di /var/log/ps-panel-cmd.log, dan artisan otomatis memakai --no-interaction. Perintah yang butuh terminal interaktif (nano, top, tinker interaktif) ditolak dengan petunjuk"
+    "Halaman PostgreSQL: kartu baru Penjelajah Data (hanya-baca). Klik nama database di Database Sizes (atau pilih dari daftar), isi password panel, lalu pilih tabel untuk melihat isinya: tabel berhalaman, urut dengan klik judul kolom, cari di semua atau satu kolom, klik sel untuk melihat nilai lengkap, dan tab Struktur (kolom, indeks, batasan)",
+    "Aman: transaksi READ ONLY dengan batas waktu 8 detik, hanya nama database/tabel/kolom yang ada di katalog yang diterima, katalog sistem tidak bisa dibuka, kolom bernama password/token/secret disamarkan kecuali diminta, dan setiap akses dicatat di /var/log/ps-panel-db.log"
   ]
 }
