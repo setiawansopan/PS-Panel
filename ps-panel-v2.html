@@ -1427,7 +1427,7 @@ body.light #login-screen::after{background:radial-gradient(ellipse 60% 50% at 50
     <h3>Add Auto Deploy</h3>
     <div class="fg">
       <label class="inp-lbl">Virtual Host / Application</label>
-      <select class="inp" id="wh-vhost">
+      <select class="inp" id="wh-vhost" onchange="whPick()">
         <option value="">-- Select a virtual host --</option>
       </select>
     </div>
@@ -3286,8 +3286,12 @@ async function loadDeployVhosts(){
     sel.innerHTML='<option value="">-- Select a virtual host --</option>';
     v.forEach(vhost=>{
       const opt=document.createElement('option');
-      opt.value=vhost.docroot;
-      opt.textContent=vhost.domain+' ('+vhost.docroot+')';
+      // Deploy runs git/composer/artisan, which need the PROJECT folder (the one holding artisan), not the
+      // docroot; Clone still targets the docroot as before.
+      const dir=id==='clone-vhost'?vhost.docroot:(vhost.projectDir||vhost.docroot);
+      opt.value=dir;
+      opt.dataset.laravel=vhost.laravel?'1':'';
+      opt.textContent=vhost.domain+' ('+dir+')';
       sel.appendChild(opt);
     });
   });
@@ -3327,6 +3331,8 @@ async function cloneRepo(){
 async function selectDeployVhost(){
   const path=document.getElementById('dep-vhost').value;
   document.getElementById('dep-path-display').textContent=path||'none selected';
+  const sel0=document.getElementById('dep-vhost');
+  if(path&&sel0.selectedOptions[0]&&sel0.selectedOptions[0].dataset.laravel==='1'){document.getElementById('dep-laravel').checked=true;toggleLaravelSteps();}
   // Load and display repository URL
   if(path){
     const vhostSel=document.getElementById('dep-vhost');
@@ -3353,13 +3359,15 @@ async function openWebhookModal(){
   if(v){
     v.forEach(vhost=>{
       const opt=document.createElement('option');
-      opt.value=vhost.docroot;
-      opt.textContent=vhost.domain+' ('+vhost.docroot+')';
+      opt.value=vhost.projectDir||vhost.docroot;
+      opt.dataset.laravel=vhost.laravel?'1':'';
+      opt.textContent=vhost.domain+' ('+(vhost.projectDir||vhost.docroot)+')';
       sel.appendChild(opt);
     });
   }
   document.getElementById('m-webhook').classList.add('open');
 }
+function whPick(){const o=document.getElementById('wh-vhost').selectedOptions[0];if(o&&o.dataset.laravel==='1')document.getElementById('wh-laravel').checked=true;}
 async function addWebhook(){
   const p=document.getElementById('wh-vhost').value.trim();if(!p){alert('Pilih virtual host terlebih dahulu');return;}
   const r=await api('POST','/api/webhooks',{path:p,branch:document.getElementById('wh-branch').value||'main',laravel:document.getElementById('wh-laravel').checked,skipBuild:document.getElementById('wh-skipbuild').checked});

@@ -656,6 +656,7 @@ app.get('/api/vhosts', auth,(req,res)=>{
     // Parse document root
     const m=content.match(/root\s+\*\s+(.+?)(?:\n|$)/);
     const docroot=m?m[1].trim():'/var/www/'+domain;
+    const lroot=laravelRootFor(domain);   // folder holding `artisan` (null for a non-Laravel site)
     // Which PHP runtime (if any) serves this site
     const rtm=parseRuntime(content);
     const phpEnabled=rtm.runtime!==null;
@@ -666,6 +667,8 @@ app.get('/api/vhosts', auth,(req,res)=>{
       domain,
       content,
       docroot,
+      projectDir: lroot || docroot,   // where git/composer/artisan must run (used by Deploy and Auto Deploy)
+      laravel: !!lroot,
       phpEnabled,
       runtime:rtm.runtime,
       phpVersion:rtm.version,
@@ -3495,9 +3498,46 @@ async function runDeploySteps(hook) {
   return { ok: true, output: outParts.join(''), steps };
 }
 
+// A Laravel deploy must run in the PROJECT folder (the one holding composer.json and artisan), but the
+// Virtual Hosts list only knows the docroot (`<project>/public`, or `<project>/public/public`). Step up from
+// a `public/` docroot to its project folder; anything else is returned unchanged.
+function resolveDeployPath(p, laravel) {
+  if (laravel && typeof p === 'string' && !fs.existsSync(path.join(p, 'composer.json'))
+      && path.basename(p) === 'public' && fs.existsSync(path.join(path.dirname(p), 'composer.json'))) return path.dirname(p);
+  return p;
+}
+
+// One deploy at a time per folder. A merge on GitHub can send several pushes within seconds, and two
+// `git pull` / `composer install` / `artisan migrate` runs on the same folder at once would corrupt each
+// other. A webhook that arrives while a deploy is running is QUEUED (only the newest one is kept, since the
+// next run pulls the latest commit anyway) and runs right after; a manual deploy is refused with a message.
+const DEPLOY_STATE = new Map();   // folder -> { pending: hook | null }
+async function deployAndRecord(hook, trigger) {
+  hook = { ...hook, path: resolveDeployPath(hook.path, hook.laravel) };   // also repairs webhooks saved with a docroot path
+  const key = hook.path, st = DEPLOY_STATE.get(key);
+  if (st) {
+    if (trigger === 'webhook') {
+      st.pending = hook;
+      console.log(`[Deploy] ${key}: a deploy is already running — this push is queued and runs right after`);
+      return { ok: true, queued: true, output: 'queued behind the running deploy', steps: [] };
+    }
+    return { ok: false, output: `Deploy lain sedang berjalan untuk folder ${key}. Tunggu sampai selesai, lalu coba lagi.`, steps: [] };
+  }
+  DEPLOY_STATE.set(key, { pending: null });
+  try {
+    let cur = hook, curTrigger = trigger, result;
+    for (;;) {
+      result = await deployAndRecordOnce(cur, curTrigger);
+      const s = DEPLOY_STATE.get(key);
+      if (!s || !s.pending) break;
+      cur = s.pending; curTrigger = 'webhook (antrean)'; s.pending = null;
+    }
+    return result;
+  } finally { DEPLOY_STATE.delete(key); }
+}
 // Runs the deploy pipeline and persists the result to deploy history regardless
 // of trigger source, so a silently-failing webhook deploy is no longer invisible.
-async function deployAndRecord(hook, trigger) {
+async function deployAndRecordOnce(hook, trigger) {
   const startedAt = new Date().toISOString();
   const result = await runDeploySteps(hook);
   const finishedAt = new Date().toISOString();
@@ -3510,8 +3550,9 @@ async function deployAndRecord(hook, trigger) {
 }
 app.get('/api/webhooks', auth, (req, res) => res.json(loadWebhooks().map(h => ({...h, secret: undefined}))));
 app.post('/api/webhooks', auth, (req, res) => {
-  const { path: p, branch, laravel, skipBuild } = req.body;
+  let { path: p, branch, laravel, skipBuild } = req.body;
   if (!p || !path.isAbsolute(p)) return res.status(400).json({ error:'Absolute path required' });
+  p = resolveDeployPath(p, laravel);   // a vhost docroot (…/public) becomes its project folder
   // Catch the most common setup mistake up front: pointing this at the app's
   // `public/` docroot (what the *vhost* should use) instead of the project
   // root (what git/composer/npm need). `git pull` alone wouldn't reveal this
@@ -3557,6 +3598,10 @@ app.post('/api/webhook/:id', (req, res) => {
   if (typeof payload.payload === 'string') {
     try { payload = JSON.parse(payload.payload); } catch { return reject(400, 'unparseable form payload'); }
   }
+  // Only a push deploys. GitHub can be set to send "everything"; create/delete/pull_request/… events must not
+  // trigger a deploy, and neither does deleting the branch.
+  if (event !== 'push') return reject(200, `event "${event}" ignored (only push events deploy)`, { skipped:true });
+  if (payload.deleted) return reject(200, `branch deleted (${payload.ref || '?'})`, { skipped:true });
   const pushedBranch = (payload.ref || '').replace('refs/heads/', '');
   if (pushedBranch !== hook.branch)
     return reject(200, `ref "${payload.ref || '(none)'}" is not branch "${hook.branch}"`, { skipped:true });
@@ -3682,10 +3727,7 @@ app.post('/api/deploy', auth, async (req,res)=>{
   // The Deploy page's vhost dropdown sends the vhost docroot, which for a
   // Laravel app is `<project>/public` — but git/composer/npm/artisan must run
   // in the project root. Step up to it instead of failing at composer install.
-  if (laravel && !fs.existsSync(path.join(p, 'composer.json'))
-      && path.basename(p) === 'public' && fs.existsSync(path.join(p, '..', 'composer.json'))) {
-    p = path.dirname(p);
-  }
+  p = resolveDeployPath(p, laravel);
   const result = await deployAndRecord({ path:p, branch, laravel, skipBuild: !!skipBuild }, 'manual');
   res.json(result);
 });
